@@ -1,5 +1,6 @@
 ﻿using ChatSocket.Server.Packets;
 using ChatSocket.Server.Packets.Impl;
+using ChatSocket.Server.Packets.Impl.Rooms;
 using ChatSocket.Server.Services;
 using System.Buffers.Binary;
 using System.Net;
@@ -36,6 +37,7 @@ public class Server
         using (client)
         {
             var user = _userService.CreateUser(client);
+            var id = user.Id;
             var stream = client.GetStream();
 
             try
@@ -46,12 +48,22 @@ public class Server
 
                     switch (packet)
                     {
-                        case LoginPacket:
-                            var loginPacket = (LoginPacket) packet;
+                        case JoinRoomPacket:
+                            var loginPacket = (JoinRoomPacket) packet;
 
-                            var roomId = loginPacket.RoomId;
+                            var roomId = loginPacket.OwnerId;
 
-                            _roomService.AddMember(roomId, user.Id);
+                            if (_roomService.GetRoomByOwner(roomId)?.Members?.Count >= 10)
+                            {
+                                await SendMessageAsync("[Server]: Комната заполнена", stream);
+                            }
+                            else if (_roomService.AddMember(roomId, user.Id))
+                            {
+                                await SendMessageAsync("[Server]: Вы вошли в комнату", stream);
+                            } else
+                            {
+                                await SendMessageAsync("[Server]: Подключение не удалось", stream);
+                            }
                             break;
 
                         case MessagePacket:
@@ -60,7 +72,7 @@ public class Server
 
                             if (room == null)
                             {
-                                await SendPacketAsync(new MessagePacket("[Server]: Гребень нахуй ты пишешь если ты не в руме"), user.Client.GetStream());
+                                await SendMessageAsync("[Server]: Вы не находитесь в комнате", stream);
                                 break;
                             }
 
@@ -70,17 +82,43 @@ public class Server
                             await BroadcastPacketAsync(user.Id, new MessagePacket($"[{user.Name}]: {messagePacket.Text}"));
 
                             break;
-                        case ChangeNamePacket:
-                            var changeNamePacket = (ChangeNamePacket) packet;
+                        case LoginPacket:
+                            var changeNamePacket = (LoginPacket) packet;
                             string name = changeNamePacket.Name;
                             if (string.IsNullOrWhiteSpace(name))
                             {
-                                await SendPacketAsync(new MessagePacket("[Server]: Кретин убейся"), user.Client.GetStream());
+                                await SendPacketAsync(new MessagePacket("[Server]: Некорректное имя"), stream);
                                 break;
                             }
-                            await SendPacketAsync(new MessagePacket("[Server]: Ваше имя изменено"), user.Client.GetStream());
+                            user.Name = name;
+                            await SendPacketAsync(new MessagePacket("[Server]: Вы вошли"), stream);
                             break;
-
+                        case RoomListPacket:
+                            var rooms = _roomService.GetRooms();
+                            await SendPacketAsync(new RoomListPacket(rooms), stream);
+                            break;
+                        case CreateRoomPacket:
+                            var createRoomPacket = (CreateRoomPacket) packet;
+                            room = _roomService.AddRoom(createRoomPacket.Name, user.Id);
+                            if (room == null)
+                            {
+                                await SendMessageAsync("[Server]: У вас уже есть комната", stream);
+                            }
+                            else
+                            {
+                                await SendMessageAsync("[Server]: Вы создали комнату", stream);
+                            }
+                            break;
+                        case DeleteRoomPacket:
+                            var removed = _roomService.RemoveRoom(user.Id);
+                            if (!removed)
+                            {
+                                await SendMessageAsync("[Server]: У вас нет своей комнаты", stream);
+                            } else
+                            {
+                                await SendMessageAsync("[Server]: Комната удалена", stream);
+                            }
+                            break;
                         case null:
                             throw new InvalidDataException("Packet is null");
                         default:
@@ -90,19 +128,32 @@ public class Server
             }
             catch (EndOfStreamException)
             {
-                Console.WriteLine($"[{user.Id}] Connection closed");
+                Console.WriteLine($"[{id}] Connection closed");
             }
             catch (IOException)
             {
-                Console.WriteLine($"[{user.Id}] Connection refused");
+                Console.WriteLine($"[{id}] Connection refused");
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[{user.Id}] Error '{ex.Message}'");
+                Console.WriteLine($"[{id}] Error '{ex.Message}'");
             }
             finally
             {
-                _userService.RemoveUser(user.Id);
+                _userService.RemoveUser(id);
+                var room = _roomService.GetRoomByMember(id);
+                if (room != null)
+                {
+                    _roomService.RemoveMember(id);
+                    if (room.Owner == id)
+                    {
+                        _roomService.RemoveRoom(id);
+                        await BroadcastMessageAsync(id, "[Server]: Комната удалена");
+                    } else
+                    {
+                        await BroadcastMessageAsync(id, $"[Server]: Пользователь '{user.Name}' вышел");
+                    }
+                }
             }
         }
     }
@@ -136,9 +187,14 @@ public class Server
         await stream.WriteAsync(buffer);
     }
 
+    public async Task SendMessageAsync(string text, NetworkStream stream)
+    {
+        await SendPacketAsync(new MessagePacket(text), stream);
+    }
+
     public async Task BroadcastPacketAsync(Guid memberId, BasePacket packet)
     {
-        foreach (var userId in _roomService.GetRoomByOwner(memberId)?.Members ?? [])
+        foreach (var userId in _roomService.GetRoomByMember(memberId)?.Members ?? [])
         {
             var user = _userService.GetUser(userId);
             if (user == null)
@@ -146,5 +202,10 @@ public class Server
 
             await SendPacketAsync(packet, user.Client.GetStream());
         }
+    }
+
+    public async Task BroadcastMessageAsync(Guid memberId, string text)
+    {
+        await BroadcastPacketAsync(memberId, new MessagePacket(text));
     }
 }

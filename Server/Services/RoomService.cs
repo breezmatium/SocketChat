@@ -21,12 +21,16 @@ public class RoomService
         return _rooms.FirstOrDefault(r => r.Owner == owner);
     }
 
-    public Room AddRoom(Guid owner, List<Guid>? members = null)
+    public Room? AddRoom(string name, Guid owner, List<Guid>? members = null)
     {
+        if (MemberInRoom(owner))
+            return null;
+
         if (members != null && !members.Contains(owner))
             members.Add(owner);
 
-        var room = new Room(owner);
+        var room = new Room(name, owner);
+        _rooms.Add(room);
         return room;
     }
 
@@ -44,16 +48,21 @@ public class RoomService
     {
         var room = _rooms.FirstOrDefault(r => r.Owner == owner);
 
-        if (room == null)
+        if (room == null || MemberInRoom(member))
             return false;
 
         room.Members.Add(member);
         return true;
     }
 
-    public bool RemoveMember(Guid owner, Guid member)
+    public bool MemberInRoom(Guid member)
     {
-        var room = _rooms.FirstOrDefault(r => r.Owner == owner);
+        return _rooms.Any(r => r.Members.Contains(member));
+    }
+
+    public bool RemoveMember(Guid member)
+    {
+        var room = _rooms.FirstOrDefault(r => r.Members.Contains(member));
 
         if (room == null)
             return false;
