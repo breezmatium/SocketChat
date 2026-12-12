@@ -11,5 +11,5 @@ namespace ChatSocket.Server.Packets;
 [JsonDerivedType(typeof(LoginPacket), "login")]
 [JsonDerivedType(typeof(CreateRoomPacket), "create_room")]
 [JsonDerivedType(typeof(RoomListPacket), "rooms")]
-[JsonDerivedType(typeof(DeleteRoomPacket), "delete_room")]
+[JsonDerivedType(typeof(LeaveRoomPacket), "leave_room")]
 public abstract class BasePacket { }

@@ -36,93 +36,65 @@ public class Server
     {
         using (client)
         {
-            var user = _userService.CreateUser(client);
+
+            var user = _userService.AddUser(client, "WAIT_REGISTER");
             var id = user.Id;
-            var stream = client.GetStream();
+
+            BasePacket? packet = await user.ReadPacketAsync();
+            if (!(packet is LoginPacket)) user.Disconnect();
+
 
             try
             {
                 while (true)
                 {
-                    BasePacket? packet = await ReadPacketAsync(stream);
+                    packet = await user.ReadPacketAsync();
 
                     switch (packet)
                     {
-                        case JoinRoomPacket:
-                            var loginPacket = (JoinRoomPacket) packet;
+                        case JoinRoomPacket joinRoomPacket:
+                            var roomId = joinRoomPacket.OwnerId;
 
-                            var roomId = loginPacket.OwnerId;
-
-                            if (_roomService.GetRoomByOwner(roomId)?.Members?.Count >= 10)
+                            if (_roomService.AddMember(roomId, user))
                             {
-                                await SendMessageAsync("[Server]: Комната заполнена", stream);
-                            }
-                            else if (_roomService.AddMember(roomId, user.Id))
-                            {
-                                await SendMessageAsync("[Server]: Вы вошли в комнату", stream);
+                                await user.WriteMessageAsync("[Server]: Вы вошли в комнату");
                             } else
                             {
-                                await SendMessageAsync("[Server]: Подключение не удалось", stream);
+                                await user.WriteMessageAsync("[Server]: Комнаты не существует");
                             }
                             break;
 
-                        case MessagePacket:
-                            var messagePacket = (MessagePacket) packet;
-                            var room = _roomService.GetRoomByMember(user.Id);
-
-                            if (room == null)
-                            {
-                                await SendMessageAsync("[Server]: Вы не находитесь в комнате", stream);
-                                break;
-                            }
-
-                            if (user.Name == null)
-                                throw new InvalidOperationException("Nickname is null");
-
-                            await BroadcastPacketAsync(user.Id, new MessagePacket($"[{user.Name}]: {messagePacket.Text}"));
-
-                            break;
-                        case LoginPacket:
-                            var changeNamePacket = (LoginPacket) packet;
-                            string name = changeNamePacket.Name;
-                            if (string.IsNullOrWhiteSpace(name))
-                            {
-                                await SendPacketAsync(new MessagePacket("[Server]: Некорректное имя"), stream);
-                                break;
-                            }
-                            user.Name = name;
-                            await SendPacketAsync(new MessagePacket("[Server]: Вы вошли"), stream);
+                        case MessagePacket messagePacket:
+                            await _roomService.BroadcastMessageAsync(id, $"[{user.Name}]: {messagePacket.Text}", true);
                             break;
                         case RoomListPacket:
                             var rooms = _roomService.GetRooms();
-                            await SendPacketAsync(new RoomListPacket(rooms), stream);
+                            var roomNames = rooms.Values.ToDictionary(room => room.OwnerId, room => room.Title);
+
+                            await user.WritePacketAsync(new RoomListPacket(roomNames));
                             break;
-                        case CreateRoomPacket:
-                            var createRoomPacket = (CreateRoomPacket) packet;
-                            room = _roomService.AddRoom(createRoomPacket.Name, user.Id);
-                            if (room == null)
+                        case CreateRoomPacket createRoomPacket:
+                            if (_roomService.AddRoom(createRoomPacket.Name, id))
                             {
-                                await SendMessageAsync("[Server]: У вас уже есть комната", stream);
-                            }
-                            else
-                            {
-                                await SendMessageAsync("[Server]: Вы создали комнату", stream);
-                            }
-                            break;
-                        case DeleteRoomPacket:
-                            var removed = _roomService.RemoveRoom(user.Id);
-                            if (!removed)
-                            {
-                                await SendMessageAsync("[Server]: У вас нет своей комнаты", stream);
+                                await user.WriteMessageAsync("[Server]: Вы создали комнату");
                             } else
                             {
-                                await SendMessageAsync("[Server]: Комната удалена", stream);
+                                await user.WriteMessageAsync("[Server]: У вас уже есть комната");
+                            }
+                            break;
+                        case LeaveRoomPacket leaveRoomPacket:
+                            if (_roomService.RemoveRoom(user.Id))
+                            {
+                                await user.WriteMessageAsync("[Server]: Вы вышли из комнаты");
+                            } else
+                            {
+                                await user.WriteMessageAsync("[Server]: У вас нету своей комнаты");
                             }
                             break;
                         case null:
-                            throw new InvalidDataException("Packet is null");
+                            throw new InvalidDataException("[Server]: Packet is null");
                         default:
-                            throw new InvalidDataException("Unknown packet");
+                            throw new InvalidDataException("[Server]: Unknown packet");
                     }
                 }
             }
@@ -141,71 +113,20 @@ public class Server
             finally
             {
                 _userService.RemoveUser(id);
-                var room = _roomService.GetRoomByMember(id);
+                var room = _roomService.GetRoom(id, true);
                 if (room != null)
                 {
                     _roomService.RemoveMember(id);
-                    if (room.Owner == id)
+                    if (room.OwnerId == id)
                     {
+                        await room.BroadcastMessageAsync("[Server]: Комната удалена");
                         _roomService.RemoveRoom(id);
-                        await BroadcastMessageAsync(id, "[Server]: Комната удалена");
                     } else
                     {
-                        await BroadcastMessageAsync(id, $"[Server]: Пользователь '{user.Name}' вышел");
+                        await room.BroadcastMessageAsync($"[Server]: Пользователь '{user.Name}' вышел");
                     }
                 }
             }
         }
-    }
-
-    public async Task<BasePacket?> ReadPacketAsync(NetworkStream stream)
-    {
-        byte[] lengthBuffer = new byte[2];
-        await stream.ReadExactlyAsync(lengthBuffer);
-
-        ushort packetLength = BinaryPrimitives.ReadUInt16LittleEndian(lengthBuffer);
-
-        byte[] payload = new byte[packetLength];
-        await stream.ReadExactlyAsync(payload);
-
-        var packet = JsonSerializer.Deserialize<BasePacket>(payload);
-
-        return packet;
-    }
-
-    public async Task SendPacketAsync(BasePacket packet, NetworkStream stream)
-    {
-        byte[] jsonBytes = JsonSerializer.SerializeToUtf8Bytes(packet);
-
-        if (jsonBytes.Length > ushort.MaxValue)
-            throw new ArgumentException("Пакет превышает 64 КБ.");
-
-        byte[] buffer = new byte[2 + jsonBytes.Length];
-        BinaryPrimitives.WriteUInt16LittleEndian(buffer, (ushort)jsonBytes.Length);
-        jsonBytes.CopyTo(buffer, 2);
-
-        await stream.WriteAsync(buffer);
-    }
-
-    public async Task SendMessageAsync(string text, NetworkStream stream)
-    {
-        await SendPacketAsync(new MessagePacket(text), stream);
-    }
-
-    public async Task BroadcastPacketAsync(Guid memberId, BasePacket packet)
-    {
-        foreach (var userId in _roomService.GetRoomByMember(memberId)?.Members ?? [])
-        {
-            var user = _userService.GetUser(userId);
-            if (user == null)
-                continue;
-
-            await SendPacketAsync(packet, user.Client.GetStream());
-        }
-    }
-
-    public async Task BroadcastMessageAsync(Guid memberId, string text)
-    {
-        await BroadcastPacketAsync(memberId, new MessagePacket(text));
     }
 }

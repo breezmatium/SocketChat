@@ -1,72 +1,82 @@
 ﻿using ChatSocket.Server.Models;
+using ChatSocket.Server.Packets;
+using ChatSocket.Server.Packets.Impl;
+using System.Collections.Concurrent;
 
 namespace ChatSocket.Server.Services;
 
 public class RoomService
 {
-    private readonly List<Room> _rooms = new();
+    private readonly ConcurrentDictionary<Guid, Room> _rooms = new();
+    private readonly IReadOnlyDictionary<Guid, Room> _readOnlyRooms;
 
-    public IReadOnlyList<Room> GetRooms() => _rooms.AsReadOnly();
-
-
-    // Member = Any member including owner
-    public Room? GetRoomByMember(Guid member)
+    public RoomService()
     {
-        return _rooms.FirstOrDefault(r => r.Members.Contains(member));
+        _readOnlyRooms = _rooms.AsReadOnly();
     }
 
-    // Owner = only owner
-    public Room? GetRoomByOwner(Guid owner)
+    public IReadOnlyDictionary<Guid, Room> GetRooms() => _readOnlyRooms;
+
+
+    public Room? GetRoom(Guid id, bool searchInMembers = false)
     {
-        return _rooms.FirstOrDefault(r => r.Owner == owner);
+        return _rooms.Values.FirstOrDefault(
+            (room) => room.OwnerId == id || (searchInMembers && room.ContainsMember(id))
+        );
     }
 
-    public Room? AddRoom(string name, Guid owner, List<Guid>? members = null)
+    public bool AddRoom(string name, Guid id)
     {
-        if (MemberInRoom(owner))
-            return null;
+        if (IsMemberInRoom(id))
+            return false;
 
-        if (members != null && !members.Contains(owner))
-            members.Add(owner);
-
-        var room = new Room(name, owner);
-        _rooms.Add(room);
-        return room;
+        var room = new Room(name, id);
+        return _rooms.TryAdd(id, room);
     }
 
-    public bool RemoveRoom(Guid owner)
+    public bool RemoveRoom(Guid id)
     {
-        var room = _rooms.FirstOrDefault(r => r.Owner == owner);
+        return _rooms.TryRemove(id, out _);
+    }
+
+    public bool AddMember(Guid id, User user)
+    {
+        var room = _rooms.Values.FirstOrDefault(r => r.OwnerId == id);
 
         if (room == null)
             return false;
 
-        return _rooms.Remove(room);
+        return room.AddMember(user);
     }
 
-    public bool AddMember(Guid owner, Guid member)
+    public bool IsMemberInRoom(Guid id)
     {
-        var room = _rooms.FirstOrDefault(r => r.Owner == owner);
+        return _rooms.Values.Any(r => r.ContainsMember(id));
+    }
 
-        if (room == null || MemberInRoom(member))
+    public bool RemoveMember(Guid id)
+    {
+        var room = _rooms.Values.FirstOrDefault(r => r.ContainsMember(id));
+
+        if (room == null)
             return false;
 
-        room.Members.Add(member);
+        return room.RemoveMember(id);
+    }
+
+    public async Task<bool> BroadcastPacketAsync(Guid id, BasePacket packet, bool searchInMembers = false)
+    {
+        var room = GetRoom(id, searchInMembers);
+
+        if (room == null)
+            return false;
+
+        await room.BroadcastPacketAsync(packet);
         return true;
     }
 
-    public bool MemberInRoom(Guid member)
+    public async Task<bool> BroadcastMessageAsync(Guid id, string text, bool searchInMembers = false)
     {
-        return _rooms.Any(r => r.Members.Contains(member));
-    }
-
-    public bool RemoveMember(Guid member)
-    {
-        var room = _rooms.FirstOrDefault(r => r.Members.Contains(member));
-
-        if (room == null)
-            return false;
-
-        return room.Members.Remove(member);
+        return await BroadcastPacketAsync(id, new MessagePacket(text), searchInMembers);
     }
 }
